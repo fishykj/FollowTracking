@@ -1,5 +1,6 @@
 """Integrated visual following. Preview only unless an explicit hardware mode is selected."""
 import argparse
+import os
 from contextlib import redirect_stdout
 import signal
 import sys
@@ -67,8 +68,16 @@ def run(args, log=None):
         from debug.devices.devices import DeviceManager
         output.devices = DeviceManager(output)
         print('[devices] 设备管理已启用，等待手动连接', file=sys.stderr, flush=True)
+    rpc = None
+    transport = getattr(args, 'runtime_transport', 'rpc')
+    if not args.demo and (args.neutral or output.session.controllable):
+        if transport == 'rpc':
+            rpc = motion.RPCTransport(motion.api)
+        elif transport != 'http':
+            raise ValueError('未知 Runtime 通信方式')
+    request = rpc or motion.api
     if output.session.controllable:
-        controller = threading.Thread(target=motion.run, args=(output,), name='mozi-motion')
+        controller = threading.Thread(target=motion.run, args=(output, request), name='mozi-motion')
         def interrupt(*_):
             output.closed.set()
             raise KeyboardInterrupt
@@ -81,12 +90,15 @@ def run(args, log=None):
             args._prepared_models = vision.prepare_models(args)
         if args.neutral or args.live:
             try:
-                motion.ensure_neutral(live=args.live, policy=args.policy)
+                if rpc:
+                    rpc.connect()
+                motion.ensure_neutral(live=args.live, policy=args.policy, request=request)
             except Exception as exc:
                 raise SystemExit(f'[motion] 启动中止 · {exc}。请核对实际使能状态，程序不会自动卸力。') from exc
         if log:
             log('run', tracking=output.session.tracking, gait=output.session.selected,
-                live=args.live, demo=args.demo, kf_hz=args.kf_hz)
+                live=args.live, demo=args.demo, kf_hz=args.kf_hz,
+                transport='demo' if args.demo else transport if args.neutral or controller else 'preview')
         output.start()
         if controller:
             label = 'DEMO' if args.demo else 'WEB-STANDBY' if output.session.standby else 'LIVE'
@@ -104,9 +116,13 @@ def run(args, log=None):
     except (OSError, RuntimeError, ValueError, vision.cv2.error) as exc:
         raise SystemExit(f'Follow: {exc}') from exc
     finally:
-        output.close()
-        if controller and controller.ident is not None:
-            controller.join()
+        try:
+            output.close()
+            if controller and controller.ident is not None:
+                controller.join()
+        finally:
+            if rpc:
+                rpc.close()
         if (args.neutral or args.live or output.session.standby) and output.worker.ident is not None:
             print('[motion] 程序结束，不自动卸力。请支撑机身并在板载控制页核对状态。', file=sys.stderr, flush=True)
 
@@ -121,12 +137,17 @@ def main():
     modes.add_argument('--web-standby', action='store_true',
                        help='Preview and wait for web control, never enable motors at startup')
     modes.add_argument('--demo', action='store_true', help='Dashboard with simulated targets and in-memory Mozi, no hardware')
+    parser.add_argument('--runtime-transport', choices=('rpc', 'http'),
+                        default=os.environ.get('MOZI_FOLLOW_TRANSPORT', 'rpc'),
+                        help='On-board status and velocity transport (default: rpc; http for legacy boards)')
     parser.add_argument('--devices', action='store_true', help='Enable manual SSH device management on the --demo dashboard')
     parser.add_argument('--auto-start', action='store_true', help='With --live, start tracking without a web click')
     parser.add_argument('--policy', default=DEFAULT, help='Velocity policy name or default (omit policy in Mozi API)')
     parser.add_argument('--yaw-sign', type=int, choices=(-1, 1), default=YAW_SIGN, help='Camera-left to turn sign')
     args = vision.parse_args(parser)
     actuate = args.live or args.neutral or args.web_standby
+    if actuate and args.runtime_transport not in ('rpc', 'http'):
+        parser.error('MOZI_FOLLOW_TRANSPORT must be rpc or http')
     if args.web_standby and args.headless:
         parser.error('--web-standby requires the dashboard')
     if actuate and (args.camera_backend != 'mozi' or args.video is not None):

@@ -117,7 +117,7 @@ class Startup(unittest.TestCase):
         self.assertEqual(self.posts(), [])
 
     def cli(self, *opts):
-        with patch.object(sys, 'argv', ['follow.py', '--camera-backend', 'mozi', *opts]), \
+        with patch.object(sys, 'argv', ['follow.py', '--camera-backend', 'mozi', '--runtime-transport', 'http', *opts]), \
              patch.object(main_predict, 'prepare_models') as prepare, \
              patch.object(main_predict, 'run') as vision, patch.object(motion, 'run') as walk, \
              patch('signal.signal'):

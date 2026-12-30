@@ -1,4 +1,4 @@
-"""Mozi loopback HTTP client."""
+"""Loopback HTTP for mode changes and explicitly selected compatibility mode."""
 from http.client import HTTPConnection
 import json
 from ..config import timing as tm

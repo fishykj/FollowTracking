@@ -336,6 +336,7 @@ class WebStandby(unittest.TestCase):
         args = make_output().args
         args.demo = False
         args.web_standby = True
+        args.runtime_transport = 'http'  # This fixture injects the legacy HTTP API.
         args.headless = False
         args.no_wave = True
         args.camera_backend = 'mozi'

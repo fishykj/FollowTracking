@@ -13,24 +13,26 @@ from vision_follow_me import TargetState
 from ..config import timing as tm
 
 from .api import api
+from .rpc_transport import RPCDisconnected, RPCTransport
 from .safety import _check_start, check_robot, start_blocker
 
 ZERO = Velocity().body()
 
 
-def ensure_neutral(*, live, policy=DEFAULT):
-    s = api('status')
+def ensure_neutral(*, live, policy=DEFAULT, request=None):
+    request = request or api
+    s = request('status')
     _check_start(s, require_upright=live)
     if live:
         select(registry(s.get('policies', [])), policy)
     if s['mode'] == 'disarmed' and not s['enabled']:
-        api('mode', {'mode': 'neutral'})
+        request('mode', {'mode': 'neutral'})
     elif s['mode'] != 'neutral':
         raise RuntimeError('机器人非空闲状态')
     deadline = monotonic() + tm.NEUTRAL_TIMEOUT
     while monotonic() < deadline:
         sleep(.2)
-        s = api('status')
+        s = request('status')
         if s['mode'] != 'neutral':
             raise RuntimeError('已退出 neutral')
         _check_start(s, require_upright=live)
@@ -59,6 +61,8 @@ class StatusMonitor(Thread):
                 started = monotonic()
                 try:
                     s = self.request('status')
+                except RPCDisconnected:
+                    raise
                 except (OSError, RuntimeError, ValueError, HTTPException) as exc:
                     if not self.session.standby and not isinstance(exc, TimeoutError):
                         raise
@@ -79,7 +83,7 @@ class StatusMonitor(Thread):
 
     def read(self, now):
         sample = self.latest
-        if isinstance(sample, StatusExpired):
+        if isinstance(sample, (StatusExpired, RPCDisconnected)):
             raise sample
         if isinstance(sample, Exception):
             raise RuntimeError(f'状态线程异常 · {sample}') from sample
@@ -130,7 +134,7 @@ class MotionLoop:
             self.request('command', self.tag(body))
         except TimeoutError:
             self.session.trace('send_timeout', attempted=body)
-            # Match an overlapping GET even after a subsequent zero is accepted.
+            # Match an overlapping status read even after a subsequent zero is accepted.
             self.history.append((monotonic(), body, False))
             raise
         self.pending = None
@@ -153,7 +157,7 @@ class MotionLoop:
             if not self.follow_id or not owns(status, self.gait, [ZERO]):
                 self.lost_ownership = True
                 raise RuntimeError('停车时无法确认步态控制权')
-        # Stop on our next tick, without waiting for a potentially slow GET.
+        # Stop on our next tick, without waiting for a potentially slow status read.
         # A newly observed different owner must never be overridden.
         sample = self.monitor.latest
         if isinstance(sample, tuple) and sample[0] >= self.after:
@@ -219,7 +223,7 @@ class MotionLoop:
             reason = str(exc)
         sent = None
         # The tagged zero is accepted only for this exact walk session.
-        # Maintain its one-second reservation even when GET is slow. Legacy
+        # Maintain its one-second reservation even when status reads are slow. Legacy
         # endpoints have no such identity, so wait for fresh ownership there.
         if self.follow_id and self.gait and not self.entering and now >= self.zero_due:
             self.zero_due = now + tm.CONTROL_MAX_GAP
@@ -238,7 +242,7 @@ class MotionLoop:
             self.session.stopped()
             return
         # In passive camera standby no motion is requested or owned. A cold
-        # camera can briefly delay HTTP reads. Session freshness still gates
+        # camera can briefly delay status reads. Session freshness still gates
         # selection/start, and the first active tick checks the full sample.
         if self.session.standby and not requested and self.gait is None:
             return
@@ -348,12 +352,19 @@ def follow(output, request=None):
         pin(session.cpu.get('motion'))
         due = monotonic()
         while not output.closed.is_set():
+            sample = monitor.latest
+            if isinstance(sample, RPCDisconnected):
+                raise sample
             loop.cycle(monotonic())
             due += tm.CONTROL_PERIOD
             now = monotonic()
             if due <= now:
                 due += (int((now-due)/tm.CONTROL_PERIOD)+1)*tm.CONTROL_PERIOD
             output.closed.wait(due-now)
+    except RPCDisconnected:
+        # No replay, including a finally-block park, on a lost session.
+        loop.lost_ownership = True
+        raise
     finally:
         try:
             loop.park()
@@ -362,9 +373,34 @@ def follow(output, request=None):
             monitor.join(timeout=tm.THREAD_WAIT)
 
 
-def run(output):
+def run(output, request=None):
     try:
-        follow(output, output.virtual.request if output.session.demo else api)
+        if output.session.demo:
+            request = output.virtual.request
+        reconnecting = False
+        while not output.closed.is_set():
+            try:
+                if isinstance(request, RPCTransport) and request.backend is None:
+                    pin(output.session.cpu.get('vision'))
+                    request.connect()
+                    if reconnecting:
+                        output.session.stopped(reason='Runtime RPC 已重连，等待重新启动跟随')
+                follow(output, request)
+                return
+            except RPCDisconnected as exc:
+                if not output.session.standby or not isinstance(request, RPCTransport):
+                    raise
+                # A new Runtime must not inherit motion intent, a cached status
+                # or the previous writer ID. Only the operator can start again.
+                output.session.stopped(str(exc))
+                with output.session.lock:
+                    output.session.board_time = None
+                    output.session.status_error = True
+                if not reconnecting:
+                    print(f'[motion] {exc}，等待重新连接', file=sys.stderr, flush=True)
+                reconnecting = True
+                request.close()
+                output.closed.wait(tm.RPC_RECONNECT)
     except Exception as exc:
         message = str(exc) or type(exc).__name__
         if exc.__context__:
@@ -373,4 +409,6 @@ def run(output):
         output.sent = f'运控已退出 · {message}'
         print(output.sent, file=sys.stderr, flush=True)
     finally:
+        if isinstance(request, RPCTransport):
+            request.close()
         output.motion_exited = True
